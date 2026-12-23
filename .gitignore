@@ -1,6 +1,8 @@
 .env
+.vercel
 eth.db
 eth.db-shm
 eth.db-wal
 node_modules/
 .DS_Store
+.env*

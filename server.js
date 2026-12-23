@@ -572,9 +572,9 @@ function readJsonBody(req) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const pathname = url.pathname;
+  const pathname = url.searchParams.get('__path') || url.pathname;
 
   try {
     if (pathname === '/api/health' && req.method === 'GET') {
@@ -716,9 +716,17 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { error: 'API endpoint not found' });
     }
 
+    const STATIC_MAP = {
+      '/': path.join(ROOT_DIR, 'index.html'),
+      '/index.html': path.join(ROOT_DIR, 'index.html'),
+      '/style.css': path.join(ROOT_DIR, 'style.css'),
+      '/script.js': path.join(ROOT_DIR, 'script.js')
+    };
+
+    const mappedPath = STATIC_MAP[pathname];
     const relPath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
     const baseName = path.basename(relPath);
-    const safePath = path.normalize(path.join(ROOT_DIR, relPath));
+    const safePath = mappedPath || path.normalize(path.join(ROOT_DIR, relPath));
     if (!safePath.startsWith(ROOT_DIR) || safePath.endsWith('.db') || BLOCKED_FILES.has(baseName)) {
       res.writeHead(403);
       return res.end('Forbidden');
@@ -736,15 +744,35 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     sendJson(res, 500, { error: err.message || 'Internal Server Error' });
   }
-});
+}
 
-initSchemaAndSeed()
-  .then(() => {
-    server.listen(PORT, () => {
-      console.log(`English Tutor Hub server running at http://localhost:${PORT} (engine: ${db.engine})`);
+let readyPromise = null;
+function ensureReady() {
+  if (!readyPromise) {
+    readyPromise = initSchemaAndSeed();
+  }
+  return readyPromise;
+}
+
+if (require.main === module) {
+  const server = http.createServer(handleRequest);
+  ensureReady()
+    .then(() => {
+      server.listen(PORT, () => {
+        console.log(`English Tutor Hub server running at http://localhost:${PORT} (engine: ${db.engine})`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to initialize database:', err);
+      process.exit(1);
     });
-  })
-  .catch((err) => {
-    console.error('Failed to initialize database:', err);
-    process.exit(1);
-  });
+}
+
+async function vercelHandler(req, res) {
+  await ensureReady();
+  return handleRequest(req, res);
+}
+vercelHandler.handleRequest = handleRequest;
+vercelHandler.ensureReady = ensureReady;
+
+module.exports = vercelHandler;
