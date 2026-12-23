@@ -1,0 +1,13 @@
+{
+  "name": "english-tutor-hub",
+  "version": "1.0.0",
+  "description": "English Tutor Hub — Node.js + Turso (libSQL) / SQLite backend & SPA",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "migrate:turso": "node migrate-to-turso.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

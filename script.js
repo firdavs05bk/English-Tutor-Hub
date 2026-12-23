@@ -10,6 +10,7 @@
     tasks: 'eth_tasks',
     submissions: 'eth_submissions',
     session: 'eth_session',
+    token: 'eth_token',
     settings: 'eth_settings',
     meta: 'eth_meta'
   };
@@ -95,6 +96,9 @@
      2. STORE & SEED
      ======================================================================== */
   const Store = {
+    isRemote: window.location.protocol.startsWith('http'),
+    _hydrating: false,
+
     load(key, fallback) {
       try {
         const raw = localStorage.getItem(key);
@@ -105,12 +109,76 @@
       }
     },
 
+    getToken() {
+      try { return localStorage.getItem(KEYS.token) || ''; } catch (e) { return ''; }
+    },
+
+    setToken(token) {
+      try {
+        if (token) localStorage.setItem(KEYS.token, token);
+        else localStorage.removeItem(KEYS.token);
+      } catch (e) {}
+    },
+
     save(key, val) {
       try {
         localStorage.setItem(key, JSON.stringify(val));
-        return true;
       } catch (e) {
         UI.toast('Ошибка сохранения: недостаточно места в хранилище', { type: 'error' });
+        return false;
+      }
+      if (this.isRemote && !this._hydrating && key !== KEYS.session && key !== KEYS.meta && key !== KEYS.token) {
+        const fieldMap = {
+          [KEYS.users]: 'users',
+          [KEYS.words]: 'words',
+          [KEYS.tasks]: 'tasks',
+          [KEYS.submissions]: 'submissions',
+          [KEYS.settings]: 'settings'
+        };
+        const field = fieldMap[key];
+        const token = this.getToken();
+        if (field && token) {
+          fetch('/api/sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`
+            },
+            body: JSON.stringify({ [field]: val })
+          }).catch(() => {});
+        }
+      }
+      return true;
+    },
+
+    async hydrateFromServer() {
+      if (!this.isRemote) return false;
+      const token = this.getToken();
+      if (!token) return false;
+      try {
+        const res = await fetch('/api/bootstrap', {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (res.status === 401) {
+          this.setToken('');
+          try { localStorage.removeItem(KEYS.session); } catch (e) {}
+          return false;
+        }
+        if (!res.ok) return false;
+        const data = await res.json();
+        if (!data || !Array.isArray(data.users) || !data.currentUser) return false;
+        this._hydrating = true;
+        this.save(KEYS.users, data.users);
+        this.save(KEYS.words, data.words || []);
+        this.save(KEYS.tasks, data.tasks || []);
+        this.save(KEYS.submissions, data.submissions || []);
+        if (data.settings) this.save(KEYS.settings, data.settings);
+        this.save(KEYS.session, { userId: data.currentUser.id });
+        this.save(KEYS.meta, { version: 1 });
+        this._hydrating = false;
+        return true;
+      } catch (e) {
+        this._hydrating = false;
         return false;
       }
     },
@@ -351,7 +419,8 @@
     timers: [],
     userMenuOpen: false,
 
-    // Login UI state
+    // Login / Register UI state
+    authTab: 'login', // login | register
     loginRole: 'student',
     loginAvatar: AVATARS[0],
     loginError: '',
@@ -948,16 +1017,75 @@
       </div>`;
   }
 
+  async function performRemoteAuth(endpoint, payload) {
+    State.loginError = '';
+    if (!Store.isRemote) {
+      // Offline file:// fallback
+      const users = State.getUsers();
+      const uname = String(payload.username || '').toLowerCase();
+      let user = users.find((u) => (u.username || u.name).toLowerCase() === uname);
+      if (endpoint.includes('register')) {
+        if (user) { State.loginError = 'Этот логин уже занят'; render(); return; }
+        user = {
+          id: uid('u'), name: payload.name, username: uname, avatar: payload.avatar || '🦊',
+          role: payload.role || 'student', xp: 0, completedTasks: [], attempts: {},
+          wordProgress: {}, badges: [], streak: 0, lastActiveDay: '', dailyXp: 0,
+          dailyDay: todayKey(), hasPerfectTest: false, createdAt: todayKey()
+        };
+        users.push(user);
+        State.saveUsers(users);
+      } else if (!user) {
+        State.loginError = 'Пользователь не найден';
+        render();
+        return;
+      }
+      State.setSessionUserId(user.id);
+      Router.go(user.role === 'teacher' ? '#/teacher' : '#/home');
+      return;
+    }
+
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        State.loginError = data.error || 'Ошибка авторизации';
+        render();
+        const form = document.querySelector('.login-grid');
+        if (form) form.classList.add('is-shaking');
+        return;
+      }
+      Store.setToken(data.token);
+      State.setSessionUserId(data.user.id);
+      await Store.hydrateFromServer();
+      applySettings(State.getSettings());
+      Router.go(data.user.role === 'teacher' ? '#/teacher' : '#/home');
+    } catch (e) {
+      State.loginError = 'Ошибка соединения с сервером';
+      render();
+    }
+  }
+
   function renderLogin() {
-    const demoUsers = State.getUsers().filter((u) => ['u_teacher', 'u_maria', 'u_ivan', 'u_alex'].includes(u.id));
+    const isReg = State.authTab === 'register';
+    const demoAccounts = [
+      { username: 'maria', avatar: '🦊', name: 'Мария', roleLabel: 'студент' },
+      { username: 'ivan', avatar: '🐼', name: 'Иван', roleLabel: 'студент' },
+      { username: 'alex', avatar: '🐸', name: 'Алекс', roleLabel: 'студент' },
+      { username: 'teacher', avatar: '🧑‍🏫', name: 'Учитель', roleLabel: 'учитель' }
+    ];
+
     return `
       <div class="login-page">
         <div class="login-grid stagger-item">
           <div class="login-brand">
             <div>
-              <div class="tag tag--gold" style="margin-bottom:14px;">Offline SPA · Тетрадь</div>
-              <h1 style="font-size:34px;color:#FFFDF7;">English Tutor Hub ✒️</h1>
-              <p style="opacity:.9;font-size:16px;">Тетрадь, которая проверяет сама: грамматика, карточки Лейтнера, XP и живой прогресс.</p>
+              <div class="tag tag--gold" style="margin-bottom:14px;background:rgba(255,255,255,.22);color:#fff;">Student App · Turso SQLite</div>
+              <h1 style="font-size:34px;color:#FFFDF7;">English Tutor Hub ✦</h1>
+              <p style="opacity:.92;font-size:16px;">Личный кабинет ученика и учителя: задания, карточки Лейтнера, тесты и живая аналитика.</p>
             </div>
             <div class="login-brand__cards">
               <div class="float-word-card"><span>apple</span><span>→ яблоко 🍎</span></div>
@@ -966,44 +1094,75 @@
           </div>
 
           <div class="login-form-wrap">
-            <h2>Открыть тетрадь</h2>
-            <p class="text-soft text-small">Введите имя или выберите готовый профиль ниже.</p>
-
-            <form id="login-form" data-action="login-submit" novalidate>
-              <div class="field">
-                <label class="field__label" for="login-name">Имя</label>
-                <input id="login-name" name="name" class="input" type="text" placeholder="Например, Анна" maxlength="24" autocomplete="off">
-                ${State.loginError ? `<div class="field-error">${escapeHTML(State.loginError)}</div>` : ''}
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:16px;">
+              <h2 style="margin:0;">${isReg ? 'Регистрация' : 'Вход в аккаунт'}</h2>
+              <div class="segment">
+                <button type="button" class="segment__btn ${!isReg ? 'is-active' : ''}" data-action="set-auth-tab" data-tab="login">Вход</button>
+                <button type="button" class="segment__btn ${isReg ? 'is-active' : ''}" data-action="set-auth-tab" data-tab="register">Регистрация</button>
               </div>
+            </div>
 
-              <div class="field">
-                <span class="field__label">Роль</span>
-                <div class="segment">
-                  <button type="button" class="segment__btn ${State.loginRole === 'student' ? 'is-active' : ''}" data-action="set-login-role" data-role="student">🎓 Студент</button>
-                  <button type="button" class="segment__btn ${State.loginRole === 'teacher' ? 'is-active' : ''}" data-action="set-login-role" data-role="teacher">🧑‍🏫 Преподаватель</button>
+            ${!isReg ? `
+              <form id="login-form" data-action="login-submit" novalidate>
+                <div class="field">
+                  <label class="field__label" for="login-username">Логин</label>
+                  <input id="login-username" name="username" class="input" type="text" placeholder="Например, ivan или maria" autocomplete="username">
                 </div>
-              </div>
-
-              <div class="field">
-                <span class="field__label">Аватар</span>
-                <div class="avatar-grid">
-                  ${AVATARS.map((av) => `
-                    <button type="button" class="avatar-btn ${State.loginAvatar === av ? 'is-selected' : ''}" data-action="set-login-avatar" data-avatar="${av}">${av}</button>
-                  `).join('')}
+                <div class="field">
+                  <label class="field__label" for="login-password">Пароль</label>
+                  <input id="login-password" name="password" class="input" type="password" placeholder="••••••" autocomplete="current-password">
                 </div>
-              </div>
-
-              <button type="submit" class="btn btn--primary" style="width:100%;margin-top:6px;">Открыть тетрадь →</button>
-            </form>
+                ${State.loginError ? `<div class="field-error" style="margin-bottom:10px;">${escapeHTML(State.loginError)}</div>` : ''}
+                <button type="submit" class="btn btn--primary" style="width:100%;margin-top:4px;">Войти →</button>
+              </form>
+            ` : `
+              <form id="register-form" data-action="register-submit" novalidate>
+                <div class="field">
+                  <label class="field__label" for="reg-name">Имя</label>
+                  <input id="reg-name" class="input" type="text" placeholder="Например, Анна" maxlength="24" autocomplete="name">
+                </div>
+                <div class="field">
+                  <label class="field__label" for="reg-username">Логин (латиница/цифры)</label>
+                  <input id="reg-username" class="input" type="text" placeholder="Например, anna_01" maxlength="24" autocomplete="username">
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+                  <div class="field">
+                    <label class="field__label" for="reg-password">Пароль</label>
+                    <input id="reg-password" class="input" type="password" placeholder="Мин. 4 символа" autocomplete="new-password">
+                  </div>
+                  <div class="field">
+                    <label class="field__label" for="reg-password2">Повтор пароля</label>
+                    <input id="reg-password2" class="input" type="password" placeholder="Повторите пароль" autocomplete="new-password">
+                  </div>
+                </div>
+                <div class="field">
+                  <span class="field__label">Роль</span>
+                  <div class="segment">
+                    <button type="button" class="segment__btn ${State.loginRole === 'student' ? 'is-active' : ''}" data-action="set-login-role" data-role="student">🎓 Студент</button>
+                    <button type="button" class="segment__btn ${State.loginRole === 'teacher' ? 'is-active' : ''}" data-action="set-login-role" data-role="teacher">🧑‍🏫 Преподаватель</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <span class="field__label">Аватар</span>
+                  <div class="avatar-grid">
+                    ${AVATARS.map((av) => `
+                      <button type="button" class="avatar-btn ${State.loginAvatar === av ? 'is-selected' : ''}" data-action="set-login-avatar" data-avatar="${av}">${av}</button>
+                    `).join('')}
+                  </div>
+                </div>
+                ${State.loginError ? `<div class="field-error" style="margin-bottom:10px;">${escapeHTML(State.loginError)}</div>` : ''}
+                <button type="submit" class="btn btn--primary" style="width:100%;margin-top:4px;">Создать аккаунт →</button>
+              </form>
+            `}
 
             <div style="margin-top:20px;padding-top:16px;border-top:1px dashed var(--line);">
-              <div class="text-xs text-soft" style="font-weight:700;text-transform:uppercase;">Демо-профили</div>
+              <div class="text-xs text-soft" style="font-weight:700;text-transform:uppercase;">Демо-аккаунты (пароль: 123456)</div>
               <div class="demo-chips">
-                ${demoUsers.map((u) => `
-                  <button type="button" class="chip" data-action="demo-login" data-id="${escapeHTML(u.id)}">
+                ${demoAccounts.map((u) => `
+                  <button type="button" class="chip" data-action="demo-login" data-username="${escapeHTML(u.username)}">
                     <span>${escapeHTML(u.avatar)}</span>
                     <span>${escapeHTML(u.name)}</span>
-                    <span class="text-xs text-soft">${u.role === 'teacher' ? 'учитель' : `${u.xp} XP`}</span>
+                    <span class="text-xs text-soft">${escapeHTML(u.roleLabel)}</span>
                   </button>
                 `).join('')}
               </div>
@@ -2615,14 +2774,31 @@
       return;
     }
     if (action === 'logout') {
+      const token = Store.getToken();
+      if (Store.isRemote && token) {
+        fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` }
+        }).catch(() => {});
+      }
+      Store.setToken('');
       State.setSessionUserId(null);
+      State.authTab = 'login';
+      State.loginError = '';
       State.runner = null;
       State.vocabSession = null;
+      State.quizSession = null;
       Router.go('#/login');
       return;
     }
 
-    // Login actions
+    // Login & Register actions
+    if (action === 'set-auth-tab') {
+      State.authTab = target.getAttribute('data-tab') || 'login';
+      State.loginError = '';
+      render();
+      return;
+    }
     if (action === 'set-login-role') {
       State.loginRole = target.getAttribute('data-role');
       render();
@@ -2634,12 +2810,8 @@
       return;
     }
     if (action === 'demo-login') {
-      const id = target.getAttribute('data-id');
-      const u = State.getUsers().find((x) => x.id === id);
-      if (u) {
-        State.setSessionUserId(u.id);
-        Router.go(u.role === 'teacher' ? '#/teacher' : '#/home');
-      }
+      const uname = target.getAttribute('data-username');
+      performRemoteAuth('/api/auth/login', { username: uname, password: '123456' });
       return;
     }
 
@@ -3204,30 +3376,51 @@
     e.preventDefault();
 
     if (action === 'login-submit') {
-      const nameInput = document.getElementById('login-name');
-      const name = (nameInput ? nameInput.value : '').trim();
-      if (name.length < 2 || name.length > 24) {
-        State.loginError = 'Имя должно быть от 2 до 24 символов';
+      const username = (document.getElementById('login-username')?.value || '').trim();
+      const password = document.getElementById('login-password')?.value || '';
+      if (!username || !password) {
+        State.loginError = 'Введите логин и пароль';
         render();
         const form = document.querySelector('.login-grid');
         if (form) form.classList.add('is-shaking');
         return;
       }
-      State.loginError = '';
-      const users = State.getUsers();
-      let user = users.find((u) => u.name.toLowerCase() === name.toLowerCase() && u.role === State.loginRole);
-      if (!user) {
-        user = {
-          id: uid('u'), name, avatar: State.loginAvatar, role: State.loginRole,
-          xp: 0, completedTasks: [], attempts: {}, wordProgress: {},
-          badges: [], streak: 0, lastActiveDay: '', dailyXp: 0, dailyDay: todayKey(),
-          hasPerfectTest: false, createdAt: todayKey()
-        };
-        users.push(user);
-        State.saveUsers(users);
+      performRemoteAuth('/api/auth/login', { username, password });
+      return;
+    }
+    if (action === 'register-submit') {
+      const name = (document.getElementById('reg-name')?.value || '').trim();
+      const username = (document.getElementById('reg-username')?.value || '').trim();
+      const password = document.getElementById('reg-password')?.value || '';
+      const password2 = document.getElementById('reg-password2')?.value || '';
+      if (name.length < 2 || name.length > 24) {
+        State.loginError = 'Имя должно быть от 2 до 24 символов';
+        render();
+        return;
       }
-      State.setSessionUserId(user.id);
-      Router.go(user.role === 'teacher' ? '#/teacher' : '#/home');
+      if (!/^[a-z0-9_.-]{3,24}$/i.test(username)) {
+        State.loginError = 'Логин: 3–24 символа (латиница, цифры, _ . -)';
+        render();
+        return;
+      }
+      if (password.length < 4) {
+        State.loginError = 'Пароль должен быть не короче 4 символов';
+        render();
+        return;
+      }
+      if (password !== password2) {
+        State.loginError = 'Пароли не совпадают';
+        render();
+        return;
+      }
+      performRemoteAuth('/api/auth/register', {
+        name,
+        username,
+        password,
+        role: State.loginRole,
+        avatar: State.loginAvatar
+      });
+      return;
     } else if (action === 'save-task-form') {
       const editId = e.target.getAttribute('data-id');
       const type = document.getElementById('td-type').value;
@@ -3383,8 +3576,17 @@
   /* ========================================================================
      11. BOOTSTRAP
      ======================================================================== */
-  Store.ensureSeeded();
-  applySettings(State.getSettings());
-  window.addEventListener('hashchange', () => Router.resolve());
-  Router.resolve();
+  (async function bootstrap() {
+    if (Store.isRemote) {
+      const hydrated = await Store.hydrateFromServer();
+      if (!hydrated) {
+        State.setSessionUserId(null);
+      }
+    } else {
+      Store.ensureSeeded();
+    }
+    applySettings(State.getSettings());
+    window.addEventListener('hashchange', () => Router.resolve());
+    Router.resolve();
+  })();
 })();
